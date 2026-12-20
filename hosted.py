@@ -138,6 +138,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except OSError as exc:
+        sys.exit(f"Unsigned build failed (OS error {exc.errno})")
     except Exception as exc:  # noqa: BLE001 - suppress sensitive diagnostics at the CLI boundary
         # Configuration parsers may include raw input in the error message.
         sys.exit(f"Unsigned build failed ({type(exc).__name__})")
