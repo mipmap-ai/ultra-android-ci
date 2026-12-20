@@ -1,0 +1,9 @@
+// Expo's template uses its debug key for release until a signing configuration
+// is supplied. Keep the build independent of both debug and upload keys.
+allprojects { project ->
+    project.pluginManager.withPlugin('com.android.application') {
+        project.androidComponents.finalizeDsl { android ->
+            android.buildTypes.getByName('release').signingConfig = null
+        }
+    }
+}

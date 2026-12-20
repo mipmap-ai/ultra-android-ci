@@ -1,0 +1,63 @@
+name: Ultra Android
+
+on:
+  push:
+    branches: [ci/ultra-play-hosted]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ultra-android-preflight
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    if: github.repository == 'mipmap-ai/ultra-android-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check out the published Ultra branch
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --single-branch --branch ultra https://github.com/mipmap-ai/t3code.git source
+          test "$(git -C source rev-parse HEAD)" = c433658b62ebce4e05b95ae5213108e387d812a1
+          echo "Ultra $(git -C source rev-parse HEAD)"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: source/package.json
+          package-manager-cache: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          java-version: "17"
+          distribution: temurin
+      - name: Install the locked workspace
+        run: |
+          set -euo pipefail
+          df -h .
+          free -h
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/ndk"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cd source
+          test "$(node -p 'process.versions.node')" = "$(node -p 'require("./package.json").engines.node')"
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          pnpm install --frozen-lockfile
+      - name: Check Android release helpers
+        run: PYTHONPATH="$PWD/source" python3 -B -m unittest mipmap.play.release_test hosted_test
+      - name: Build and inspect an unsigned release bundle
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$RUNNER_TEMP/bundletool.jar"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check
+          cd source
+          PYTHONPATH="$PWD" /usr/bin/time -v python3 -B ../hosted.py preflight
+      - name: Check available build space
+        if: always()
+        run: df -h .
