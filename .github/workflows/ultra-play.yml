@@ -116,8 +116,12 @@ jobs:
           test "$(node -p 'process.versions.node')" = "$(node -p 'require("./source/package.json").engines.node')"
           test "$(node -p 'require("./source/package.json").packageManager')" = "pnpm@$(node -p 'require("./tools/package.json").dependencies.pnpm')"
           npm ci --prefix tools --ignore-scripts --no-audit --no-fund
+          # pnpm ships a shell fallback until its own installer sets up the
+          # native binary. Python and Gradle both need a direct executable.
+          node tools/node_modules/pnpm/install.js
           echo "$PWD/tools/node_modules/.bin" >> "$GITHUB_PATH"
           export PATH="$PWD/tools/node_modules/.bin:$PATH"
+          test "$(python3 -c 'import subprocess; print(subprocess.check_output(["pnpm", "--version"], text=True).strip())')" = "$(node -p 'require("./tools/package.json").dependencies.pnpm')"
           cd source
           pnpm install --frozen-lockfile
       - name: Check Android release helpers
