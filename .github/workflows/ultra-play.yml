@@ -1,31 +1,106 @@
 name: Ultra Android
+run-name: Ultra Android · ${{ inputs.mode || 'check ultra' }}
 
 on:
-  push:
-    branches: [ci/ultra-play-hosted]
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Validate signing or publish to Google Play internal testing"
+        required: true
+        type: choice
+        options: [validate, publish]
+        default: validate
 
 permissions:
-  contents: read
+  contents: read # Check out the protected release scripts.
 
+# At most one Play edit at a time. A pending run resolves the latest Ultra
+# head when it starts, even if multiple branch changes arrive meanwhile.
 concurrency:
-  group: ultra-android-preflight
-  cancel-in-progress: true
+  group: ultra-android-release
+  cancel-in-progress: false
 
 jobs:
+  select:
+    name: Select the latest Ultra revision
+    if: >-
+      github.repository == 'mipmap-ai/ultra-android-ci' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.mode == 'validate' || vars.PLAY_PUBLISH_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      actions: read # Look up earlier attempt records before starting a build.
+    outputs:
+      revision: ${{ steps.head.outputs.revision }}
+      code: ${{ steps.head.outputs.code }}
+      mode: ${{ steps.head.outputs.mode }}
+    steps:
+      - name: Find the current Ultra revision
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode || 'publish' }}
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote --exit-code https://github.com/mipmap-ai/t3code.git refs/heads/ultra | cut -f1)
+          [[ $head =~ ^[a-f0-9]{40}$ ]]
+          [[ $MODE == validate || $MODE == publish ]]
+          echo "Current Ultra revision $head"
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=attempt-$head" \
+              --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | length')
+            [[ $previous =~ ^[0-9]+$ ]]
+            if [[ $previous != 0 ]]; then
+              echo "Already attempted this revision. Use manual publish for a retry."
+              exit 0
+            fi
+          fi
+          # Separate the hosted counter from all legacy reservations.
+          code=$((64 + GITHUB_RUN_NUMBER))
+          (( code > 64 && code <= 2100000000 ))
+          {
+            echo "revision=$head"
+            echo "code=$code"
+            echo "mode=$MODE"
+          } >> "$GITHUB_OUTPUT"
+          printf '%s %s %s\n' "$head" "$code" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/attempt.txt"
+      - name: Record a single automatic attempt for this revision
+        if: steps.head.outputs.mode == 'publish'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attempt-${{ steps.head.outputs.revision }}
+          path: ${{ runner.temp }}/attempt.txt
+          retention-days: 60
+          if-no-files-found: error
+          overwrite: true
+
   bundle:
-    if: github.repository == 'mipmap-ai/ultra-android-ci'
+    name: Build the Android bundle
+    needs: select
+    if: needs.select.outputs.revision != ''
+    environment: ultra-android-build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      REVISION: ${{ needs.select.outputs.revision }}
+      VERSION_CODE: ${{ needs.select.outputs.code }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      artifact: ${{ steps.transfer.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Check out the published Ultra branch
+      - name: Check out the verified Ultra branch
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git clone --quiet --depth 1 --single-branch --branch ultra https://github.com/mipmap-ai/t3code.git source
-          test "$(git -C source rev-parse HEAD)" = c433658b62ebce4e05b95ae5213108e387d812a1
-          echo "Ultra $(git -C source rev-parse HEAD)"
+          test "$(git -C source rev-parse HEAD)" = "$REVISION"
+          bash bundletool.sh
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: source/package.json
@@ -38,26 +113,100 @@ jobs:
         run: |
           set -euo pipefail
           df -h .
-          free -h
-          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/ndk"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(node -p 'process.versions.node')" = "$(node -p 'require("./source/package.json").engines.node')"
+          test "$(node -p 'require("./source/package.json").packageManager')" = "pnpm@$(node -p 'require("./tools/package.json").dependencies.pnpm')"
+          npm ci --prefix tools --ignore-scripts --no-audit --no-fund
+          echo "$PWD/tools/node_modules/.bin" >> "$GITHUB_PATH"
+          export PATH="$PWD/tools/node_modules/.bin:$PATH"
           cd source
-          test "$(node -p 'process.versions.node')" = "$(node -p 'require("./package.json").engines.node')"
-          npm install --global "$(node -p 'require("./package.json").packageManager')"
           pnpm install --frozen-lockfile
       - name: Check Android release helpers
         run: PYTHONPATH="$PWD/source" python3 -B -m unittest mipmap.play.release_test hosted_test
-      - name: Build and inspect an unsigned release bundle
+      - name: Build and encrypt an unsigned release bundle
+        id: build
         env:
           NODE_OPTIONS: --max-old-space-size=4096
           CMAKE_BUILD_PARALLEL_LEVEL: "2"
+          ANDROID_FIREBASE: ${{ secrets.ANDROID_FIREBASE }}
+          TRANSFER_CERT: ${{ secrets.TRANSFER_CERT }}
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --location --retry 3 https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$RUNNER_TEMP/bundletool.jar"
-          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check
+          umask 077
           cd source
-          PYTHONPATH="$PWD" /usr/bin/time -v python3 -B ../hosted.py preflight
-      - name: Check available build space
+          PYTHONPATH="$PWD" /usr/bin/time -v python3 -B ../hosted.py
+      - name: Transfer the encrypted bundle
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encrypted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned.cms
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Check remaining build space
         if: always()
         run: df -h .
+
+  release:
+    name: Verify the signed release through Google Play
+    needs: [select, bundle]
+    if: >-
+      needs.bundle.outputs.artifact != '' &&
+      (needs.select.outputs.mode == 'validate' || vars.PLAY_PUBLISH_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    environment: ultra-play-internal
+    timeout-minutes: 15
+    env:
+      REVISION: ${{ needs.select.outputs.revision }}
+      VERSION_CODE: ${{ needs.select.outputs.code }}
+      BUNDLE_DIGEST: ${{ needs.bundle.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Verify the reviewed publisher and install locked dependencies
+        run: |
+          set -euo pipefail
+          bash source.sh
+          bash bundletool.sh
+          python3.12 -m venv "$RUNNER_TEMP/publisher"
+          "$RUNNER_TEMP/publisher/bin/python" -m pip install --only-binary=:all: --require-hashes -r play-publisher.txt
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          java-version: "17"
+          distribution: temurin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.bundle.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/delivery
+      - name: Verify digest, manifest, architecture and bundle structure
+        env:
+          TRANSFER_KEY: ${{ secrets.TRANSFER_KEY }}
+        run: |
+          cd source
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/publisher/bin/python" -B ../publish.py inspect
+      - name: Sign with the Ultra upload key and verify the certificate
+        env:
+          UPLOAD_P12: ${{ secrets.UPLOAD_P12 }}
+          UPLOAD_PASSWORD: ${{ secrets.UPLOAD_PASSWORD }}
+        run: |
+          cd source
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/publisher/bin/python" -B ../publish.py sign
+      - name: Check Google Play and confirm the requested action
+        id: play
+        env:
+          MODE: ${{ needs.select.outputs.mode }}
+          PLAY_PUBLISHER: ${{ secrets.PLAY_PUBLISHER }}
+        run: |
+          set -euo pipefail
+          cd source
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/publisher/bin/python" -B ../publish.py "$MODE"
+      - name: Record Google Play confirmation
+        if: steps.play.outputs.published != ''
+        env:
+          PUBLISHED: ${{ steps.play.outputs.published }}
+        run: echo "Google Play internal confirmed version $PUBLISHED for $REVISION" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove application files
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/{delivery/unsigned.cms,ultra.aab,signed.aab}
