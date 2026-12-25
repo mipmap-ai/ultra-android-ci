@@ -118,6 +118,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
       - *setup
       - run: vp run --filter @t3tools/desktop ensure:electron
+      - name: Test the repository scripts
+        run: |
+          python3 -B .github/scripts/stage-preview-bundle.test.py
+          python3 -B -m unittest mipmap.delivery.tests.test_migration_safety
+          # workflow-credentials.test.cjs covers upstream's store release and fails on ultra itself,
+          # which sets its own app version.
+          node --test $(ls .github/scripts/*.test.mjs .github/scripts/*.test.cjs | grep -v workflow-credentials)
       - name: Test
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
@@ -185,6 +192,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - env:
-          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
-        run: test "$FAILED" = false
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          # A job may be skipped only when the Changes job said it was not needed.
+          jq -e '.changes.outputs as $gates
+            | all(to_entries[]; .value.result == "success"
+                or (.value.result == "skipped" and $gates[.key] == "false"))' <<< "$RESULTS" > /dev/null
