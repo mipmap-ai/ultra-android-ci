@@ -29,6 +29,12 @@ The run is named after the revision, and its **Ultra checks** job passes only wh
 
 These jobs run unreviewed code. Never give them an environment or a secret, and never let the release workflow restore a cache.
 
+Which jobs run and which may be skipped is tested by `checks_test.py`. After changing that workflow, run it here:
+
+```sh
+python3 -B -m unittest checks_test
+```
+
 ## Credentials and build isolation
 
 Protect `main` with a pull request and restrict both [GitHub environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) to that branch. The workflow uses read-only GitHub permissions. Supply secrets through the environments as base64-encoded bytes using standard input.
