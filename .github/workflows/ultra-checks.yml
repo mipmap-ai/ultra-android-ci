@@ -1,0 +1,190 @@
+# Runs Ultra's full checks on GitHub's free Linux runners, so they don't compete for memory on a Mac.
+# It lives here because GitHub starts no workflow runs in mipmap-ai/t3code.
+#
+# Every job below runs code from an unreviewed branch. Keep this workflow free of `environment:` and
+# `secrets`, so that code can never reach the signing or Google Play credentials. The jobs also save
+# dependency caches in this repository, so the release workflow must never restore one.
+name: Ultra checks
+run-name: Ultra checks · ${{ inputs.revision }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Full commit SHA in mipmap-ai/t3code to check"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ultra-checks-${{ inputs.revision }}
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      revision: ${{ steps.revision.outputs.revision }}
+      test: ${{ steps.detect.outputs.test }}
+      test_packages: ${{ steps.detect.outputs.test_packages }}
+      test_web: ${{ steps.detect.outputs.test_web }}
+      test_server: ${{ steps.detect.outputs.test_server }}
+      rust: ${{ steps.detect.outputs.rust }}
+    steps:
+      - name: Find where the revision left the ultra branch
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ $REVISION =~ ^[a-f0-9]{40}$ ]]
+          base=$(gh api "repos/mipmap-ai/t3code/compare/ultra...$REVISION" --jq .merge_base_commit.sha)
+          [[ $base =~ ^[a-f0-9]{40}$ ]]
+          { echo "revision=$REVISION"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: mipmap-ai/t3code
+          ref: ${{ steps.revision.outputs.revision }}
+          persist-credentials: false
+          sparse-checkout: |
+            /pnpm-workspace.yaml
+            /.github/scripts/ci-changes.cjs
+            /*/package.json
+            /*/*/package.json
+            /apps/mobile-nitro/Modules/*/package.json
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - name: Pick the jobs this change needs
+        id: detect
+        env:
+          BASE: ${{ steps.revision.outputs.base }}
+        run: |
+          set -euo pipefail
+          # The ultra branch itself has no change to compare, so it runs every job.
+          if [[ $BASE == "$(git rev-parse HEAD)" ]]; then
+            node .github/scripts/ci-changes.cjs | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$BASE"
+          git diff --name-only --no-renames -z "$BASE" HEAD > "$RUNNER_TEMP/changed-paths"
+          node .github/scripts/ci-changes.cjs --paths "$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: mipmap-ai/t3code
+          ref: ${{ needs.changes.outputs.revision }}
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+      - &setup
+        uses: ./.github/actions/setup-ci-deps
+      - name: Check generated files
+        run: |
+          vp run --filter @t3tools/source-control-github generate --check
+          vp run --filter t3 generate --check
+          vp run --filter @t3tools/issue-tracker-linear generate --check
+          vp run html-render:generate --check
+          vp run i18n:check
+      - name: Check unused code
+        if: ${{ !cancelled() }}
+        run: vp run knip:check
+      - name: Check format, lint and types
+        if: ${{ !cancelled() }}
+        run: vpr check
+
+  test:
+    name: Test
+    needs: changes
+    if: needs.changes.outputs.test != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - name: Install browser secret helper build libraries
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+      - *setup
+      - run: vp run --filter @t3tools/desktop ensure:electron
+      - name: Test
+        env:
+          TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
+        run: |
+          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
+          if [[ -n "$TEST_PACKAGES" ]]; then
+            filters=()
+            for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
+          fi
+          vp run --parallel --concurrency-limit 2 "${filters[@]}" test
+
+  test_web:
+    name: Test Web ${{ matrix.shard }}
+    needs: changes
+    if: needs.changes.outputs.test_web != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - *checkout
+      - *setup
+      - run: node apps/web/node_modules/playwright/cli.js install --with-deps --no-shell chromium
+      - run: vp run --filter @t3tools/web test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  test_server:
+    name: Test Server ${{ matrix.shard }}
+    needs: changes
+    if: needs.changes.outputs.test_server != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - *checkout
+      - *setup
+      - run: node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+      - run: vp run test:cached -- --shard ${{ matrix.shard }}/${{ strategy.job-total }} --concurrency 4 apps/server
+
+  rust:
+    name: Rust
+    needs: changes
+    if: needs.changes.outputs.rust != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - name: Check and test Rust crates
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+            cargo +stable fmt --manifest-path "native/$crate/Cargo.toml" -- --check
+            cargo +stable test --locked --manifest-path "native/$crate/Cargo.toml"
+          done
+
+  # One name to look at: passes only when every job above passed or was not needed.
+  result:
+    name: Ultra checks
+    needs: [changes, lint, test, test_web, test_server, rust]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: test "$FAILED" = false
