@@ -17,6 +17,18 @@ The scheduled check runs on `main` every five minutes. [GitHub may delay or drop
 - The version code is 64 plus the workflow run number. Skipped checks can leave gaps. Preserve the workflow identity. Before replacing the workflow or restarting a legacy publisher, reconcile all Play tracks and reservations. The publisher refuses a version code at or below the Play maximum.
 - Check the source revision before upload and again after validation. A mismatch discards the edit. If the commit response is lost, inspect the internal track before retrying. Keep the local release Bots disabled.
 
+## Check a branch before merging
+
+[Ultra checks](https://github.com/mipmap-ai/ultra-android-ci/actions/workflows/ultra-checks.yml) runs the source repository's lint, unused-code, unit, browser, server and Rust checks on free Linux runners, so they don't take memory from a Mac that is running agents. GitHub starts no workflow runs in the source repository, which is why it lives here. Push the branch there, then from its checkout:
+
+```sh
+gh workflow run ultra-checks.yml -R mipmap-ai/ultra-android-ci -f revision="$(git rev-parse HEAD)"
+```
+
+The run is named after the revision, and its **Ultra checks** job passes only when every needed job passed. Jobs the change can't affect are skipped. It doesn't replace the Xcode Cloud check the source repository requires.
+
+These jobs run unreviewed code. Never give them an environment or a secret, and never let the release workflow restore a cache.
+
 ## Credentials and build isolation
 
 Protect `main` with a pull request and restrict both [GitHub environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) to that branch. The workflow uses read-only GitHub permissions. Supply secrets through the environments as base64-encoded bytes using standard input.

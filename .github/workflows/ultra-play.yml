@@ -50,13 +50,16 @@ jobs:
           [[ $MODE == validate || $MODE == publish ]]
           echo "Current Ultra revision $head"
           if [[ $GITHUB_EVENT_NAME == schedule ]]; then
-            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=attempt-$head" \
-              --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | length')
-            [[ $previous =~ ^[0-9]+$ ]]
-            if [[ $previous != 0 ]]; then
-              echo "Already attempted this revision. Use manual publish for a retry."
-              exit 0
-            fi
+            attempts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=attempt-$head&per_page=100" \
+              --jq '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .workflow_run.id')
+            for run in $attempts; do
+              # Ultra checks runs unreviewed code, which could upload an artifact with this name.
+              workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .path)
+              if [[ $workflow == .github/workflows/ultra-play.yml ]]; then
+                echo "Already attempted this revision. Use manual publish for a retry."
+                exit 0
+              fi
+            done
           fi
           # Separate the hosted counter from all legacy reservations.
           code=$((64 + GITHUB_RUN_NUMBER))
