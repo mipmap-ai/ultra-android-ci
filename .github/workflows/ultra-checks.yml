@@ -30,6 +30,8 @@ jobs:
       revision: ${{ steps.revision.outputs.revision }}
       test: ${{ steps.detect.outputs.test }}
       test_packages: ${{ steps.detect.outputs.test_packages }}
+      test_mobile: ${{ steps.split.outputs.test_mobile }}
+      test_client_runtime: ${{ steps.split.outputs.test_client_runtime }}
       test_web: ${{ steps.detect.outputs.test_web }}
       test_server: ${{ steps.detect.outputs.test_server }}
       rust: ${{ steps.detect.outputs.rust }}
@@ -72,6 +74,25 @@ jobs:
           git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$BASE"
           git diff --name-only --no-renames -z "$BASE" HEAD > "$RUNNER_TEMP/changed-paths"
           node .github/scripts/ci-changes.cjs --paths "$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_OUTPUT"
+      # The slowest packages of the Test job have jobs of their own. Each output is named after its
+      # job, because the final job looks up a skipped job's reason by that name.
+      - name: Pick the split-out package jobs
+        id: split
+        env:
+          TEST: ${{ steps.detect.outputs.test }}
+          TEST_PACKAGES: ${{ steps.detect.outputs.test_packages }}
+        run: |
+          set -euo pipefail
+          # An empty list means every package. The spaces make a match cover the whole name.
+          needed() {
+            if [[ $TEST == false ]]; then echo false
+            elif [[ -z $TEST_PACKAGES || " $TEST_PACKAGES " == *" $1 "* ]]; then echo true
+            else echo false; fi
+          }
+          {
+            echo "test_mobile=$(needed @t3tools/mobile)"
+            echo "test_client_runtime=$(needed @t3tools/client-runtime)"
+          } | tee -a "$GITHUB_OUTPUT"
 
   lint:
     name: Lint
@@ -132,12 +153,47 @@ jobs:
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
         run: |
-          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
+          # These packages have their own jobs below.
+          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web'
+            --filter '!@t3tools/mobile' --filter '!@t3tools/client-runtime')
           if [[ -n "$TEST_PACKAGES" ]]; then
             filters=()
-            for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
+            for package in $TEST_PACKAGES; do
+              case $package in @t3tools/mobile | @t3tools/client-runtime) continue ;; esac
+              filters+=(--filter "$package")
+            done
+            if [[ ${#filters[@]} == 0 ]]; then
+              echo "Every affected package has its own job."
+              exit 0
+            fi
           fi
           vp run --parallel --concurrency-limit 2 "${filters[@]}" test
+
+  test_mobile:
+    name: Test Mobile ${{ matrix.shard }}
+    needs: changes
+    if: needs.changes.outputs.test_mobile != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - *checkout
+      - *setup
+      - run: vp run --filter @t3tools/mobile test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  test_client_runtime:
+    name: Test Client Runtime
+    needs: changes
+    if: needs.changes.outputs.test_client_runtime != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - *checkout
+      - *setup
+      - run: vp run --filter @t3tools/client-runtime test
 
   test_web:
     name: Test Web ${{ matrix.shard }}
@@ -190,7 +246,7 @@ jobs:
   # One name to look at: passes only when every job above passed or was not needed.
   result:
     name: Ultra checks
-    needs: [changes, lint, test, test_web, test_server, rust]
+    needs: [changes, lint, test, test_mobile, test_client_runtime, test_web, test_server, rust]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
