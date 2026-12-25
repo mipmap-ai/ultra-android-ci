@@ -92,6 +92,8 @@ jobs:
           sparse-checkout-cone-mode: false
       - &setup
         uses: ./.github/actions/setup-ci-deps
+      - name: Reject committed PR images
+        run: test -z "$(git ls-files .github/pr-assets)"
       - name: Check generated files
         run: |
           vp run --filter @t3tools/source-control-github generate --check
@@ -122,9 +124,10 @@ jobs:
         run: |
           python3 -B .github/scripts/stage-preview-bundle.test.py
           python3 -B -m unittest mipmap.delivery.tests.test_migration_safety
-          # workflow-credentials.test.cjs covers upstream's store release and fails on ultra itself,
-          # which sets its own app version.
-          node --test $(ls .github/scripts/*.test.mjs .github/scripts/*.test.cjs | grep -v workflow-credentials)
+          # The skipped test covers upstream's store release and fails on ultra itself, which sets its
+          # own app version.
+          node --test --test-skip-pattern='^a version override rewrites only the app version$' \
+            .github/scripts/*.test.mjs .github/scripts/*.test.cjs
       - name: Test
         env:
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
